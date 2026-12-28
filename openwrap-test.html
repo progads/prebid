@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenWrap video test page (StarHub set-top box)</title>
+  <link rel="icon" href="favicon.ico" sizes="any">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/video.js@7.21.6/dist/video-js.min.css">
+  <style>
+    html, body { margin: 0; height: 100%; background: #fff; }
+    body { display: flex; flex-direction: column; align-items: center; justify-content: center; font: 16px/1.4 system-ui, sans-serif; color: #222; }
+    /* One 16:9 box, at most 640x360. The stream and the ads both fill it. */
+    #player_box { position: relative; width: min(640px, 100vw, calc((100vh - 130px) * 16 / 9)); aspect-ratio: 16 / 9; background: #000; }
+    #player_box .video-js { width: 100%; height: 100%; }
+    #ad_box { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: none; z-index: 10; }
+    #ad_button { margin-top: 16px; padding: 12px 24px; font: inherit; font-weight: 600; color: #fff; background: #0b62c4; border: 0; border-radius: 6px; cursor: pointer; }
+    #ad_button:disabled { background: #6b7280; cursor: default; }
+    #ad_button:focus-visible { outline: 3px solid #111; outline-offset: 2px; }
+    #status { margin: 10px 16px 0; min-height: 44px; max-width: 640px; text-align: center; }
+    /* Set-top box: the player fills the TV; the button and status sit on top of it */
+    .stb body { display: block; overflow: hidden; background: #000; }
+    .stb #player_box { width: 100vw; height: 100vh; }
+    .stb #ad_button { position: fixed; left: 5vw; bottom: 14vh; margin: 0; z-index: 5; font-size: 28px; }
+    .stb #ad_button:focus { outline: 5px solid #fff; outline-offset: 4px; }
+    .stb #status { position: fixed; left: 5vw; bottom: 5vh; margin: 0; padding: 6px 14px; min-height: 0; max-width: 90vw; z-index: 5; font-size: 22px; color: #fff; background: rgba(0,0,0,.7); }
+    .stb.ad-on #ad_button, .stb.ad-on #status { display: none; }
+  </style>
+</head>
+<body>
+  <div id="player_box">
+    <video id="content_video" class="video-js vjs-default-skin vjs-big-play-centered" controls muted playsinline preload="auto">
+      <source src="https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8" type="application/x-mpegURL">
+    </video>
+    <div id="ad_box"></div>
+  </div>
+  <button id="ad_button" type="button" disabled>Request ad</button>
+  <div id="status" role="status">Loading OpenWrap…</div>
+
+  <script src="https://imasdk.googleapis.com/js/sdkloader/ima3.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/video.js@7.21.6/dist/video.min.js"></script>
+
+  <script>
+    // ---- Settings ----
+    var PUBLISHER_ID = '166054';
+    var PROFILE_ID = '22260';
+    var VERSION = '1';                          // your staging version; '' once the profile is live
+    // GAM test network 137679306: order SG-OR-OPENWRAP
+    //   SG-LI-OPENWRAP-01  PubMatic bids. Targets pwtbst=1 and pwtecp; its creative loads the ad using pwtcid.
+    //   SG-LI-OPENWRAP-02  Backup test ad. No key-values, so it can serve without a PubMatic bid.
+    var AD_UNIT = '/137679306/SG-AU-OPENWRAP';  // must match the PubMatic mapping exactly
+    var SIZE = [1920, 1080];                    // the size sent to GAM (the player itself shows at 640x360)
+    var MAX_WAIT_MS = 5000;                     // call GAM without PubMatic bids after this long; keep it above the OpenWrap profile timeout
+    var AD_FORMATS = ['video/mp4'];             // PubMatic is asked for these, and the ad player plays nothing else
+    var MAX_BITRATE = 50000;                    // highest ad bitrate, in kbps (50000 = 50 Mbps)
+    var MIN_SEC = 5, MAX_SEC = 30;              // allowed ad length
+    var AD_POSITION = 'preroll';                // preroll, midroll or postroll
+
+    // Deal ID: '' for none, or a PubMatic deal ID in quotes. The page address overrides it:
+    // ?deal=YOUR-DEAL-ID for one test, or ?deal=none to send none.
+    var DEAL_ID = '';
+    (function () {
+      var m = /[?&]deal=([^&#]*)/.exec(location.search);
+      if (m) DEAL_ID = decodeURIComponent(m[1]).trim();
+      if (/^none$/i.test(DEAL_ID)) DEAL_ID = '';
+      if (DEAL_ID && !/^[\w.:-]{4,}$/.test(DEAL_ID)) { console.warn('[OW test] Deal ID ignored: it needs at least 4 letters, digits, or . : - _'); DEAL_ID = ''; }
+    })();
+
+    // PubMatic ad tag ID and custom targeting (dctr). '' uses whatever the OpenWrap profile has.
+    // Several dctr pairs are separated with |, such as 'campaign_id=PM-HZED-0557|genre=sports'.
+    // The publisher ID is PUBLISHER_ID above.
+    var PM_AD_SLOT = '7745064';
+    var PM_DCTR = '';
+
+    // StarHub app identity: same values as the live PubMatic demand tags in SpringServe
+    var APP = {
+      name: 'Starhub TV+ Pro',
+      bundle: 'com.starhub.tv.stb',
+      domain: 'starhubtvplus.com',
+      storeurl: 'https://play.google.com/store/apps/details?id=com.starhub.tv.stb'
+    };
+
+    // ---- Device ----
+    // Open the page with ?device=stb ON THE BOX ONLY. Without it the page sends normal web
+    // requests, so a laptop is never declared to buyers as a set-top box.
+    var IS_STB = /[?&]device=stb(&|$)/.test(location.search);
+    if (IS_STB) document.documentElement.className = 'stb';
+
+    // The box app supplies the advertising ID through a JavaScript bridge (not the page address,
+    // which is passed on to ad partners). getDeviceInfo() returns a JSON string:
+    //   {"ifa":"<advertising ID>","ifaType":"aaid","lat":0}
+    // ifaType: "aaid" for a Google advertising ID, "dpid" for any other resettable ID.
+    // lat: 1 if the viewer has limited ad tracking.
+    function getDevice() {
+      var d = {};
+      if (!IS_STB) return d;
+      try { d = JSON.parse(window.StarHubSTB.getDeviceInfo()) || {}; }
+      catch (e) { console.warn('[OW test] No device info from the box app: sending no advertising ID'); }
+      var ok = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(d.ifa || '') && !/^[0-]+$/.test(d.ifa);
+      var lat = d.lat === undefined ? undefined : (Number(d.lat) ? 1 : 0);
+      // Never send an all-zero ID: Google treats it as a child-directed request.
+      return { ifa: ok && lat === 0 ? d.ifa : '', ifaType: d.ifaType || 'dpid', lat: lat };
+    }
+
+    var PWT = {};
+    var player = videojs('content_video');
+    var box = document.getElementById('player_box');
+    var adBox = document.getElementById('ad_box');
+    var button = document.getElementById('ad_button');
+    var statusBox = document.getElementById('status');
+    var adContainer, adsLoader, adsManager, bidText = '';
+
+    function hideId(url) { return url.replace(/([?&]rdid=)[^&]+/, '$1(hidden)'); }
+    function log(text, data) { console.log('[OW test] ' + text, data === undefined ? '' : data); }
+    function show(text) { statusBox.textContent = text; }
+
+    // The stream starts by itself (muted). Ads are only requested by the button.
+    player.ready(function () {
+      var p = player.play();
+      if (p && p.catch) p.catch(function () { log('Autoplay blocked: press play'); });
+    });
+
+    // ---- 1. Button: ask PubMatic, then GAM, then play the ad ----
+    button.addEventListener('click', function () {
+      if (!window.google || !google.ima) { show('Google\'s ad player did not load. Turn off any ad blocker and reload.'); return; }
+      button.disabled = true;
+      if (IS_STB) player.muted(false);          // TV ads play with sound; the OK press allows it
+      setUpIma();
+      show('Asking PubMatic for bids…');
+      getAdUrl(function (url) {
+        log('GAM URL', hideId(url));
+        show(bidText + ' Calling GAM…');
+        var r = new google.ima.AdsRequest();
+        r.adTagUrl = url;
+        r.linearAdSlotWidth = r.nonLinearAdSlotWidth = box.clientWidth;
+        r.linearAdSlotHeight = r.nonLinearAdSlotHeight = box.clientHeight;
+        r.setAdWillAutoPlay(true);
+        r.setAdWillPlayMuted(player.muted());
+        adsLoader.requestAds(r);
+      });
+    });
+
+    // Prebid can stop an auction before contacting any bidder, so check that a request really went out
+    var requestSent = false;
+    function watchRequests() {
+      var pb = window.owpbjs;
+      requestSent = false;
+      if (watchRequests.on || !pb || typeof pb.onEvent !== 'function') return;
+      watchRequests.on = true;
+      pb.onEvent('bidRequested', function (e) {
+        if (e && e.bidderCode === 'pubmatic') { requestSent = true; log('Request sent to PubMatic'); }
+      });
+    }
+
+    // The video ad we ask PubMatic for
+    function videoSettings() {
+      return {
+        context: 'instream', playerSize: SIZE, w: SIZE[0], h: SIZE[1], mimes: AD_FORMATS, maxbitrate: MAX_BITRATE,
+        protocols: [2, 3, 5, 6], minduration: MIN_SEC, maxduration: MAX_SEC,
+        plcmt: 1, linearity: 1, skip: 0, startdelay: { preroll: 0, midroll: -1, postroll: -2 }[AD_POSITION],
+        playbackmethod: [player.muted() ? 2 : 1]
+      };
+    }
+
+    // OpenWrap calls this just before it asks for bids. Adds the settings above to the PubMatic request.
+    PWT.HookForPrebidRequestBids = function (adUnits) {
+      var sent = null;
+      (adUnits || []).forEach(function (unit) {
+        // OpenWrap takes the video settings from its profile and asks for a banner if there are none.
+        // This makes sure PubMatic is always asked for the video ad set up on this page.
+        if (!unit.mediaTypes || !unit.mediaTypes.video) console.warn('[OW test] The OpenWrap profile has no video settings for this ad unit: using the ones on this page');
+        unit.mediaTypes = { video: videoSettings() };
+        (unit.bids || []).forEach(function (bid) {
+          if (bid.bidder !== 'pubmatic') return;
+          var p = bid.params = bid.params || {};
+          p.publisherId = PUBLISHER_ID;
+          p.video = videoSettings();
+          if (PM_AD_SLOT) { p.adSlot = PM_AD_SLOT; delete p.hashedKey; }   // hashedKey would override adSlot
+          if (PM_DCTR) p.dctr = PM_DCTR;
+          if (DEAL_ID) p.deals = [DEAL_ID];
+          sent = { publisherId: p.publisherId, adSlot: p.adSlot, dctr: p.dctr || 'none', deal: DEAL_ID || 'none' };
+        });
+      });
+      if (sent) log('Added to the PubMatic request: ' + JSON.stringify(sent));
+      else console.warn('[OW test] adSlot, dctr and deal ID not added: no PubMatic bidder found in this profile');
+    };
+
+    // ---- 2. Get PubMatic bids and build the GAM VAST URL ----
+    function getAdUrl(done) {
+      var finished = false;
+      function finish(url, text) {
+        if (finished) return;
+        finished = true;
+        bidText = text;
+        log(text);
+        done(url);
+      }
+      setTimeout(function () { finish(plainGamUrl(), 'PubMatic: no answer in time.'); }, MAX_WAIT_MS);
+      if (typeof PWT.requestBids !== 'function') { finish(plainGamUrl(), 'PubMatic: OpenWrap did not load.'); return; }
+      try {
+        describeInventory();
+        watchRequests();
+        PWT.requestBids([{
+          code: 'video-1',
+          divId: 'content_video',
+          adUnitId: AD_UNIT,
+          adUnitIndex: '0',
+          mediaTypes: { video: videoSettings() },
+          sizes: [SIZE]
+        }], function (adUnits) {
+          log('Bid result', adUnits);
+          var unit = adUnits && adUnits[0];
+          var hasBid = !!(unit && unit.bidData && unit.bidData.wb);
+          if (!hasBid) {
+            if (watchRequests.on && !requestSent) {
+              console.warn('[OW test] OpenWrap never contacted PubMatic. Check Consent Management in the profile: with it on and no consent tool on the page, the auction is stopped.');
+              finish(plainGamUrl(), 'PubMatic: not contacted, see console.');
+            } else finish(plainGamUrl(), 'PubMatic: no bid.');
+            return;
+          }
+          // Take only the bid's key-values from OpenWrap's URL. The rest of that URL describes a web page.
+          var keys = '';
+          try { keys = new URL(PWT.generateDFPURL(unit, {})).searchParams.get('cust_params') || ''; }
+          catch (e) { console.error('[OW test] Could not read the bid key-values', e); }
+          keys = openWrapKeys(keys);
+          finish(gamUrl(keys), keys ? 'PubMatic: bid received.' : 'PubMatic: bid received but not passed to GAM, see console.');
+        });
+      } catch (e) {
+        console.error('[OW test] OpenWrap error', e);
+        finish(plainGamUrl(), 'PubMatic: OpenWrap error, see console.');
+      }
+    }
+
+    // On the box, tell OpenWrap this is the StarHub app on a set-top box, not a website
+    function describeInventory() {
+      if (!IS_STB) return;
+      var pb = window.owpbjs;                   // the Prebid copy inside OpenWrap
+      if (!pb || typeof pb.mergeConfig !== 'function') { console.warn('[OW test] Could not set the app and device details in OpenWrap'); return; }
+      var d = getDevice();
+      var device = { devicetype: 7 };           // 7 = set-top box
+      if (d.lat !== undefined) device.lmt = d.lat;
+      if (d.ifa) { device.ifa = d.ifa; device.ext = { ifa_type: d.ifaType }; }
+      pb.mergeConfig({ ortb2: {
+        app: { name: APP.name, bundle: APP.bundle, domain: APP.domain, storeurl: APP.storeurl, publisher: { domain: APP.domain } },
+        device: device
+      } });
+    }
+
+    // SG-LI-OPENWRAP-01 targets pwtbst and pwtecp, and its creative loads the ad using pwtcid.
+    // Drops Prebid's own hb_ keys, which these line items don't use, and warns if a needed key is missing.
+    function openWrapKeys(keys) {
+      if (!keys) return keys;
+      var q = new URLSearchParams(keys), out = new URLSearchParams();
+      q.forEach(function (value, key) {
+        if (key.indexOf('hb_') === 0) return;
+        if (!DEAL_ID && /^pwtd(id|eal)/.test(key)) return;    // no deal ID wanted
+        out.append(key, value);
+      });
+      // pwtdid always comes from the bid itself, so GAM never treats a normal bid as a deal
+      if (DEAL_ID && out.get('pwtdid') !== DEAL_ID) console.warn('[OW test] The winning bid did not use deal ' + DEAL_ID);
+      ['pwtbst', 'pwtecp', 'pwtcid'].forEach(function (k) {
+        if (!out.get(k)) console.warn('[OW test] ' + k + ' is missing: SG-LI-OPENWRAP-01 cannot serve this bid');
+      });
+      log('Key-values sent to GAM', out.toString());
+      return out.toString();
+    }
+
+    // The GAM video tag. bidKeys holds the PubMatic key-values, or '' when there is no bid.
+    function gamUrl(bidKeys) {
+      var page = IS_STB ? 'https://' + APP.domain + '/' : location.href.split(/[?#]/)[0];
+      var p = {
+        iu: AD_UNIT, sz: SIZE.join('x'), env: 'vp', gdfp_req: 1, output: 'vast', unviewed_position_start: 1,
+        url: page, description_url: page, correlator: Date.now(),
+        plcmt: 1, vpos: AD_POSITION, vpa: 'auto', vpmute: player.muted() ? 1 : 0,
+        min_ad_duration: MIN_SEC * 1000, max_ad_duration: MAX_SEC * 1000
+      };
+      if (IS_STB) {
+        var d = getDevice();
+        p.dth = 7;                              // 7 = set-top box. Don't add devt=stb: this GAM network rejects it (error 400)
+        p.msid = APP.bundle; p.an = APP.name;
+        if (d.lat !== undefined) p.is_lat = d.lat;
+        if (d.ifa) { p.rdid = d.ifa; p.idtype = d.ifaType; }
+      }
+      if (bidKeys) p.cust_params = bidKeys;
+      return 'https://pubads.g.doubleclick.net/gampad/ads?' + Object.keys(p).map(function (k) {
+        return k + '=' + encodeURIComponent(p[k]);
+      }).join('&');
+    }
+    function plainGamUrl() { return gamUrl(''); }
+
+    // ---- 3. Google IMA: plays the VAST ad on top of the stream ----
+    function setUpIma() {
+      if (adContainer) return;
+      google.ima.settings.setVpaidMode(google.ima.ImaSdkSettings.VpaidMode.DISABLED);   // plain video ads only
+      adContainer = new google.ima.AdDisplayContainer(adBox, box.querySelector('video'));
+      adContainer.initialize();                 // must happen inside the button click
+      adsLoader = new google.ima.AdsLoader(adContainer);
+      adsLoader.addEventListener(google.ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED, onAdLoaded, false);
+      adsLoader.addEventListener(google.ima.AdErrorEvent.Type.AD_ERROR, onAdError, false);
+    }
+
+    function onAdLoaded(e) {
+      var T = google.ima.AdEvent.Type;
+      var settings = new google.ima.AdsRenderingSettings();
+      settings.mimeTypes = AD_FORMATS;          // GAM may return several formats; pick only from these
+      settings.bitrate = MAX_BITRATE;           // pick the best version below this
+      adsManager = e.getAdsManager({ currentTime: 0 }, settings);
+      adsManager.addEventListener(google.ima.AdErrorEvent.Type.AD_ERROR, onAdError);
+      adsManager.addEventListener(T.CONTENT_PAUSE_REQUESTED, function () { player.pause(); });
+      adsManager.addEventListener(T.STARTED, function (ev) {
+        var ad = ev.getAd();
+        log('Ad started', { adId: ad.getAdId(), adSystem: ad.getAdSystem(), title: ad.getTitle(), format: ad.getContentType(), wrapperIds: ad.getWrapperAdIds(), wrapperSystems: ad.getWrapperAdSystems() });
+        show(bidText + ' Ad playing (ad ID ' + (ad.getWrapperAdIds().slice(-1)[0] || ad.getAdId()) + ').');
+      });
+      adsManager.addEventListener(T.ALL_ADS_COMPLETED, function () { endAd('Ad finished.'); });
+      try {
+        adBox.style.display = 'block';
+        document.documentElement.classList.add('ad-on');
+        adsManager.init(box.clientWidth, box.clientHeight, google.ima.ViewMode.NORMAL);
+        adsManager.setVolume(player.muted() ? 0 : player.volume());
+        adsManager.start();
+      } catch (err) { onAdError(err); }
+    }
+
+    function onAdError(e) {
+      var err = e && e.getError ? e.getError() : e;
+      console.warn('[OW test] Ad error: ' + err);
+      endAd('No ad played. ' + err);
+    }
+
+    function endAd(text) {
+      if (adsManager) { adsManager.destroy(); adsManager = null; }
+      adsLoader.contentComplete();              // lets the next click request a new ad
+      adBox.style.display = 'none';
+      document.documentElement.classList.remove('ad-on');
+      show(bidText + ' ' + text);
+      button.disabled = false;
+      if (IS_STB) button.focus();               // so the remote's OK button works again
+      var p = player.play();
+      if (p && p.catch) p.catch(function () {});
+    }
+
+    // Keep the ad the same size as the player
+    function resizeAd() {
+      if (adsManager) adsManager.resize(box.clientWidth, box.clientHeight, google.ima.ViewMode.NORMAL);
+    }
+    if (window.ResizeObserver) new ResizeObserver(resizeAd).observe(box);
+    else window.addEventListener('resize', resizeAd);   // older box browsers
+
+    // ---- 4. Load OpenWrap. ?pwtv=2 in the page address overrides the version. ----
+    function ready(text) { if (!ready.done) { ready.done = true; button.disabled = false; if (IS_STB) button.focus(); show(text); } }
+    PWT.jsLoaded = function () { ready('Ready. Press the button to request an ad.'); };
+    setTimeout(function () { ready('OpenWrap is slow to load. You can still request an ad from GAM.'); }, MAX_WAIT_MS);
+    (function () {
+      var m = /[?&]pwtv=(\d+)/.exec(location.search);
+      var version = m ? m[1] : VERSION;
+      var s = document.createElement('script');
+      s.async = true;
+      s.src = 'https://ads.pubmatic.com/AdServer/js/pwt/' + PUBLISHER_ID + '/' + PROFILE_ID +
+              (version ? '/' + version : '') + '/pwt.js';
+      s.onerror = function () { ready('OpenWrap version ' + (version || 'live') + ' did not load. The button will call GAM only.'); };
+      document.head.appendChild(s);
+    })();
+  </script>
+</body>
+</html>
