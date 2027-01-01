@@ -210,6 +210,7 @@
       contentUrl: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',  // HLS (.m3u8) or MP4
       floorUsd: 4.90,
       dealId: 'OX-hop-ev0sqw',                                         // '' = open auction; or an OpenX deal ID
+      customParams: { pg_deal: '660713629', campid: '4266705500' },
       minAdSeconds: 5,
       maxAdSeconds: 60,
       playerWidth: 640,                                   // size of the player window on the page
@@ -357,7 +358,7 @@ Modules: openxBidAdapter, gamAdServerVideo, priceFloors, consentManagementTcf, t
         bids: [{
           bidder: 'openx', params: DEMO
             ? { delDomain: 'se-demo-d.openx.net', unit: '539439964' }
-            : { delDomain: S.openxDelDomain, unit: S.openxUnit }
+            : { delDomain: S.openxDelDomain, unit: S.openxUnit, customParams: S.customParams }
         }]
       };
       if (APP_TEST) adUnit.bids[0].params.test = true;
